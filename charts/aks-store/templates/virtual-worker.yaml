@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: virtual-worker
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: virtual-worker
+  template:
+    metadata:
+      labels:
+        app: virtual-worker
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+        - name: virtual-worker
+          image: {{ .Values.registry }}/virtual-worker:{{ .Values.virtualWorker.tag | default .Chart.AppVersion }}
+          env:
+            - name: MAKELINE_SERVICE_URL
+              value: http://makeline-service:3001
+            - name: ORDERS_PER_HOUR
+              value: {{ .Values.virtualWorker.ordersPerHour | quote }}
+          resources:
+            {{- toYaml .Values.virtualWorker.resources | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: [cat, /proc/1/status]
+            failureThreshold: 3
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: [cat, /proc/1/status]
+            failureThreshold: 5
+            initialDelaySeconds: 10
+            periodSeconds: 10

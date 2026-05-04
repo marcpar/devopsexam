@@ -1,0 +1,213 @@
+name: CD
+
+on:
+  # Trigger automatically once CI succeeds on main
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+  # Allow manual deploys with an optional image tag override
+  workflow_dispatch:
+    inputs:
+      image-tag:
+        description: "Image tag to deploy (defaults to latest sha- tag in manifest)"
+        required: false
+        default: ""
+      environment:
+        description: "Target environment"
+        required: true
+        default: "production"
+        type: choice
+        options: [production, staging]
+
+# Only one deployment at a time per environment
+concurrency:
+  group: cd-${{ github.event.inputs.environment || 'production' }}
+  cancel-in-progress: false   # queue deploys, never cancel mid-flight
+
+jobs:
+  deploy:
+    name: Deploy to AKS
+    runs-on: ubuntu-latest
+
+    # Skip if the triggering CI run failed
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+
+    permissions:
+      id-token: write   # OIDC Azure login
+      contents: read
+      deployments: write
+
+    env:
+      AKS_CLUSTER_NAME:   ${{ vars.AKS_CLUSTER_NAME }}
+      AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+      K8S_NAMESPACE:      pets
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Checkout the latest commit on main (which contains the updated manifest)
+          ref: main
+
+      # ------------------------------------------------------------------
+      # Auth
+      # ------------------------------------------------------------------
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get AKS credentials
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ env.AKS_RESOURCE_GROUP }}
+          cluster-name:   ${{ env.AKS_CLUSTER_NAME }}
+          admin: false     # use Entra ID RBAC
+
+      # ------------------------------------------------------------------
+      # Optional: override image tag for manual deploys
+      # ------------------------------------------------------------------
+
+      - name: Override image tag (manual deploy only)
+        if: github.event.inputs.image-tag != ''
+        env:
+          TAG:      ${{ github.event.inputs.image-tag }}
+          REGISTRY: ${{ vars.ACR_LOGIN_SERVER }}
+        run: |
+          SERVICES=(
+            order-service makeline-service product-service
+            store-front store-admin virtual-customer virtual-worker
+          )
+          for svc in "${SERVICES[@]}"; do
+            sed -i \
+              "s|image:.*${svc}:[^ ]*|image: ${REGISTRY}/${svc}:${TAG}|g" \
+              k8s/manifest.yaml
+          done
+          echo "Manifest after tag override:"
+          grep "image:" k8s/manifest.yaml
+
+      # ------------------------------------------------------------------
+      # Deploy
+      # ------------------------------------------------------------------
+
+      - name: Create namespace if missing
+        run: |
+          kubectl create namespace ${{ env.K8S_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply manifests
+        run: kubectl apply -f k8s/manifest.yaml -n ${{ env.K8S_NAMESPACE }}
+
+      # ------------------------------------------------------------------
+      # Wait for rollouts
+      # ------------------------------------------------------------------
+
+      - name: Wait – order-service
+        run: kubectl rollout status deployment/order-service -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – makeline-service
+        run: kubectl rollout status deployment/makeline-service -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – product-service
+        run: kubectl rollout status deployment/product-service -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – store-front
+        run: kubectl rollout status deployment/store-front -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – store-admin
+        run: kubectl rollout status deployment/store-admin -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – rabbitmq StatefulSet
+        run: kubectl rollout status statefulset/rabbitmq -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      - name: Wait – mongodb StatefulSet
+        run: kubectl rollout status statefulset/mongodb -n ${{ env.K8S_NAMESPACE }} --timeout=180s
+
+      # ------------------------------------------------------------------
+      # Post-deploy health check
+      # ------------------------------------------------------------------
+
+      - name: Health check – all pods running
+        run: |
+          echo "=== Pod status ==="
+          kubectl get pods -n ${{ env.K8S_NAMESPACE }}
+
+          NOT_RUNNING=$(kubectl get pods -n ${{ env.K8S_NAMESPACE }} \
+            --field-selector=status.phase!=Running,status.phase!=Succeeded \
+            --no-headers 2>/dev/null | grep -v "Completed" | wc -l)
+
+          if [ "$NOT_RUNNING" -gt 0 ]; then
+            echo "ERROR: $NOT_RUNNING pod(s) are not in Running state"
+            kubectl get pods -n ${{ env.K8S_NAMESPACE }} \
+              --field-selector=status.phase!=Running,status.phase!=Succeeded
+            exit 1
+          fi
+          echo "All pods are healthy."
+
+      - name: Health check – store-front HTTP
+        run: |
+          INGRESS_IP=$(kubectl get ingress store-ingress \
+            -n ${{ env.K8S_NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
+
+          if [ -z "$INGRESS_IP" ]; then
+            echo "Ingress IP not yet assigned — skipping HTTP check"
+            exit 0
+          fi
+
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            --retry 5 --retry-delay 5 \
+            "http://${INGRESS_IP}/health")
+
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "store-front health check returned HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+          echo "store-front is healthy (HTTP 200) at http://${INGRESS_IP}"
+
+      # ------------------------------------------------------------------
+      # Summary
+      # ------------------------------------------------------------------
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          echo "## Deployment Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Resource | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          kubectl get deployments,statefulsets -n ${{ env.K8S_NAMESPACE }} \
+            --no-headers \
+            -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas,DESIRED:.spec.replicas' \
+          | while read name ready desired; do
+              if [ "$ready" = "$desired" ]; then
+                echo "| $name | ✅ $ready/$desired |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "| $name | ❌ $ready/$desired |" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Deployed at:** $(date -u)" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Commit:** ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------
+      # Rollback on failure
+      # ------------------------------------------------------------------
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed — rolling back all deployments"
+          for deploy in order-service makeline-service product-service store-front store-admin; do
+            kubectl rollout undo deployment/$deploy -n ${{ env.K8S_NAMESPACE }} || true
+          done
+          echo "Rollback complete. Check pod logs for root cause."

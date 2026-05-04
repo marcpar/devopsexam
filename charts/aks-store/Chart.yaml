@@ -1,0 +1,12 @@
+apiVersion: v2
+name: aks-store
+description: Helm chart for the AKS Store Demo — includes resource limits and NetworkPolicies
+type: application
+version: 1.0.0
+appVersion: "2.1.0"
+keywords:
+  - aks
+  - demo
+  - store
+maintainers:
+  - name: devopsexam
